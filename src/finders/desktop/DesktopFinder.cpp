@@ -32,6 +32,56 @@ static std::optional<std::string> readFileAsString(const std::filesystem::path& 
     return trim(std::string((std::istreambuf_iterator<char>(file)), (std::istreambuf_iterator<char>())));
 }
 
+static bool binaryExistsInPath(const std::string& bin) {
+    const auto PATH = getenv("PATH");
+    if (!PATH)
+        return false;
+
+    CConstVarList paths(PATH, 0, ':', false);
+    for (const auto& dir : paths) {
+        if (dir.empty())
+            continue;
+
+        const auto      FULL = std::filesystem::path(dir) / bin;
+        std::error_code ec;
+        if (std::filesystem::exists(FULL, ec) && !ec && access(FULL.c_str(), X_OK) == 0)
+            return true;
+    }
+
+    return false;
+}
+
+// maps a terminal binary to the command prefix that runs a program inside it.
+// kitty / foot take the command directly, gnome-terminal uses --, wezterm uses
+// `start --`, everything else (alacritty, konsole, ghostty, xterm, unknown) uses -e.
+static std::string terminalInvocation(const std::string& bin) {
+    if (bin == "kitty" || bin == "foot")
+        return bin;
+    if (bin == "gnome-terminal")
+        return bin + " --";
+    if (bin == "wezterm")
+        return "wezterm start --";
+    return bin + " -e";
+}
+
+// resolves a terminal prefix when finders:desktop_terminal is unset: $TERMINAL first,
+// then the first installed terminal from a small Wayland-first list. Empty if none found.
+static std::string detectTerminalPrefix() {
+    if (const auto TERM = getenv("TERMINAL"); TERM && *TERM)
+        return terminalInvocation(TERM);
+
+    static const std::vector<std::string> KNOWN = {
+        "kitty", "foot", "alacritty", "wezterm", "ghostty", "konsole", "gnome-terminal", "xterm",
+    };
+
+    for (const auto& t : KNOWN) {
+        if (binaryExistsInPath(t))
+            return terminalInvocation(t);
+    }
+
+    return "";
+}
+
 class CDesktopEntry : public IFinderResult {
   public:
     CDesktopEntry()          = default;
@@ -57,10 +107,21 @@ class CDesktopEntry : public IFinderResult {
         static auto            PLAUNCHPREFIX = Hyprlang::CSimpleConfigValue<Hyprlang::STRING>(g_configManager->m_config.get(), "finders:desktop_launch_prefix");
         static auto            PTERMINALEXEC = Hyprlang::CSimpleConfigValue<Hyprlang::STRING>(g_configManager->m_config.get(), "finders:desktop_terminal");
         const std::string_view LAUNCH_PREFIX = *PLAUNCHPREFIX;
-        const std::string_view TERMINAL_EXEC = *PTERMINALEXEC;
 
-        auto                   toExec = std::format("{}{}{}", LAUNCH_PREFIX.empty() ? std::string{""} : std::string{LAUNCH_PREFIX} + std::string{" "},
-                                                    m_terminal && !TERMINAL_EXEC.empty() ? std::string{TERMINAL_EXEC} + std::string{" "} : std::string{""}, m_exec);
+        std::string            terminalPrefix;
+        if (m_terminal) {
+            const std::string_view CONFIGURED = *PTERMINALEXEC;
+            if (!CONFIGURED.empty())
+                terminalPrefix = std::string{CONFIGURED} + std::string{" "};
+            else {
+                // config unset: fall back to $TERMINAL, then a known-terminal probe (resolved once)
+                static const std::string DETECTED = detectTerminalPrefix();
+                if (!DETECTED.empty())
+                    terminalPrefix = DETECTED + std::string{" "};
+            }
+        }
+
+        auto toExec = std::format("{}{}{}", LAUNCH_PREFIX.empty() ? std::string{""} : std::string{LAUNCH_PREFIX} + std::string{" "}, terminalPrefix, m_exec);
 
         Debug::log(TRACE, "Running {}", toExec);
 
